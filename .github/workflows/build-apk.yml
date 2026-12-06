@@ -1,0 +1,110 @@
+name: Compilar APK
+
+# Compila el juego y deja el APK como archivo descargable en la pestana Actions.
+# Funciona con el proyecto subido suelto (project.godot en la raiz del repo)
+# o con el .zip del proyecto subido tal cual a la raiz del repo.
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.3"
+
+jobs:
+  apk:
+    name: Compilar APK de Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Descargar el codigo
+        uses: actions/checkout@v4
+
+      - name: Ubicar el proyecto
+        run: |
+          if [ -f project.godot ]; then
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          else
+            zip_file=$(find . -maxdepth 1 -name '*.zip' | head -n 1)
+            if [ -z "$zip_file" ]; then
+              echo "No encontre project.godot ni un .zip con el proyecto en la raiz del repo"
+              exit 1
+            fi
+            unzip -q "$zip_file" -d _proyecto
+            found=$(find _proyecto -name project.godot | head -n 1)
+            if [ -z "$found" ]; then
+              echo "El zip no tiene un project.godot"
+              exit 1
+            fi
+            echo "PROJECT_DIR=$(dirname "$found")" >> "$GITHUB_ENV"
+          fi
+
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Instalar piezas del Android SDK
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "build-tools;34.0.0" "platforms;android-34"
+          echo "ANDROID_SDK_DIR=$SDK" >> "$GITHUB_ENV"
+
+      - name: Instalar Godot y las plantillas de exportacion
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends libfontconfig1 libxcursor1 libxi6 libxrandr2 libxinerama1 libgl1 || true
+          cd "$RUNNER_TEMP"
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          curl -fsSL -o godot.zip "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          curl -fsSL -o templates.tpz "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q godot.zip
+          sudo mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" /usr/local/bin/godot
+          unzip -q templates.tpz
+          mkdir -p "$HOME/.local/share/godot/export_templates"
+          mv templates "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          godot --version
+
+      - name: Configurar Godot para exportar a Android
+        run: |
+          keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android \
+            -keystore "$HOME/debug.keystore" -storepass android \
+            -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
+          mkdir -p "$HOME/.config/godot"
+          settings="$HOME/.config/godot/editor_settings-${GODOT_VERSION}.tres"
+          {
+            echo '[gd_resource type="EditorSettings" format=3]'
+            echo ''
+            echo '[resource]'
+            echo "export/android/android_sdk_path = \"$ANDROID_SDK_DIR\""
+            echo "export/android/java_sdk_path = \"$JAVA_HOME\""
+            echo "export/android/debug_keystore = \"$HOME/debug.keystore\""
+            echo 'export/android/debug_keystore_user = "androiddebugkey"'
+            echo 'export/android/debug_keystore_pass = "android"'
+          } > "$settings"
+          cp "$settings" "$HOME/.config/godot/editor_settings-4.tres"
+
+      - name: Importar el proyecto
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          timeout 300 godot --headless --import || true
+          timeout 300 godot --headless --import || true
+
+      - name: Exportar el APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          mkdir -p build
+          godot --headless --export-debug "Android" build/bloques.apk
+          ls -l build
+          test -s build/bloques.apk
+
+      - name: Subir el APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bloques-APK
+          path: ${{ env.PROJECT_DIR }}/build/bloques.apk
+          if-no-files-found: error
